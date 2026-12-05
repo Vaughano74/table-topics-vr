@@ -1,0 +1,597 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Table Topics VR</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0f16; overflow: hidden; font-family: system-ui, sans-serif; }
+  #info { position: absolute; top: 12px; left: 16px; right: 16px; text-align: center; color: #cfd8e3; font-size: 14px; pointer-events: none; text-shadow: 0 1px 3px #000; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+<script src="topics.js"></script>
+</head>
+<body>
+<div id="info"><b>Table Topics VR</b> · open on a Quest and press Enter VR · on a computer, click the lectern panel</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ================= Settings & state =================
+const CATEGORIES = ['All', ...new Set(TOPICS.map((t) => t.category))];
+const LEVELS = ['All', 'Beginner', 'Intermediate', 'Advanced'];
+const DURATIONS = [30, 60, 90, 120, 180, 300];
+const PREPS = [0, 15, 30, 60];
+const AUDIENCES = [
+  { label: 'None', n: 0 },
+  { label: 'Small', n: 8 },
+  { label: 'Large', n: 24 },
+  { label: 'Distracted', n: 24, distracted: true },
+];
+const SETTINGS_KEY = 'table-topics-vr-settings';
+const HISTORY_KEY = 'table-topics-studio-v1';   // same key as the 2D app, so "unseen questions" is shared when hosted together
+
+const settings = { cat: 0, level: 0, dur: 3, prep: 2, aud: 1 };
+try { Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch {}
+function saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch {} }
+function readHistory() { try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch { return []; } }
+function writeHistory(h) { try { localStorage.setItem(HISTORY_KEY, JSON.stringify(h.slice(0, 500))); } catch {} }
+
+const state = { topic: null, phase: 'idle', remaining: DURATIONS[settings.dur], started: 0, speakingStart: 0, spokenMs: 0, applauseUntil: 0, status: 'Press “New question” to begin' };
+const idleOrDone = () => state.phase === 'idle' || state.phase === 'done';
+const secs = (n) => String(Math.floor(n / 60)).padStart(2, '0') + ':' + String(n % 60).padStart(2, '0');
+
+// ================= Renderer, scene, camera =================
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0b0f16);
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 60);
+
+scene.add(new THREE.HemisphereLight(0xfff1dd, 0x1a1420, 0.9));
+const stageSpot = new THREE.SpotLight(0xfff0d0, 25, 12, 0.6, 0.5, 1.2);
+stageSpot.position.set(0, 4.2, -2.5);
+stageSpot.target.position.set(0, 0, 0);
+scene.add(stageSpot, stageSpot.target);
+const houseLight = new THREE.PointLight(0xffd9a8, 18, 14, 1.4);
+houseLight.position.set(0, 3.6, -5);
+scene.add(houseLight);
+
+const lambert = (color) => new THREE.MeshLambertMaterial({ color });
+function box(w, h, d, mat, x, y, z, parent) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+
+// ================= The hall =================
+// You stand on the stage at the origin (y = 0 is the stage top); the hall floor sits 0.45 m lower.
+const hall = new THREE.Group();
+hall.position.y = -0.45;
+scene.add(hall);
+
+box(12, 0.1, 14, lambert(0x3a2230), 0, -0.05, -5, hall);                       // carpet
+box(12, 0.1, 14, lambert(0x14161d), 0, 4.95, -5, hall);                        // ceiling
+box(12, 5, 0.2, lambert(0x2a3142), 0, 2.5, -9.6, hall);                        // back wall
+box(0.2, 5, 14, lambert(0x283040), -6, 2.5, -5, hall);                         // left wall
+box(0.2, 5, 14, lambert(0x283040), 6, 2.5, -5, hall);                          // right wall
+box(12, 5, 0.2, lambert(0x6e1b26), 0, 2.5, 2.2, hall);                         // curtain behind you
+box(7, 0.45, 3.4, lambert(0x6b4a2f), 0, 0.225, 0.3, hall);                     // stage
+box(7, 0.04, 0.06, lambert(0xd8b26a), 0, 0.45, -1.4, hall);                    // stage edge trim
+
+// Raked seating: 4 rows, each a little higher than the one in front
+const ROWS = [{ z: -2.9, n: 6 }, { z: -4.0, n: 8 }, { z: -5.1, n: 8 }, { z: -6.2, n: 10 }];
+const seatMat = lambert(0x7a2f3a), seatBackMat = lambert(0x5d222b), riserMat = lambert(0x32202a);
+const seatGeo = new THREE.BoxGeometry(0.46, 0.08, 0.44), backGeo = new THREE.BoxGeometry(0.46, 0.55, 0.06);
+const spots = [];
+ROWS.forEach((row, r) => {
+  const rise = r * 0.3;
+  if (rise) box(11.6, rise, 1.1, riserMat, 0, rise / 2, row.z, hall);
+  for (let i = 0; i < row.n; i++) {
+    const x = (i - (row.n - 1) / 2) * 0.8;
+    const seat = new THREE.Mesh(seatGeo, seatMat); seat.position.set(x, rise + 0.45, row.z); hall.add(seat);
+    const back = new THREE.Mesh(backGeo, seatBackMat); back.position.set(x, rise + 0.75, row.z - 0.22); hall.add(back);
+    spots.push({ x, y: rise, z: row.z, r });
+  }
+});
+// Fill from the front row, centre outwards
+spots.sort((a, b) => a.r - b.r || Math.abs(a.x) - Math.abs(b.x));
+
+// ================= Audience =================
+const SKINS = [0xcb987a, 0xe5b38f, 0x9d6d52, 0xf0ceb6, 0x7a4e38];
+const SHIRTS = [0x5d94c2, 0xb779ae, 0x4c9589, 0xb6a169, 0x6876a8, 0xc46a5a];
+const HAIR = [0x2b1d14, 0x5a3a22, 0x111111, 0x8c6a3f, 0x9a9a9a];
+const geo = {
+  torso: new THREE.CapsuleGeometry(0.17, 0.28, 4, 10),
+  head: new THREE.SphereGeometry(0.11, 18, 14),
+  hair: new THREE.SphereGeometry(0.115, 18, 10, 0, Math.PI * 2, 0, Math.PI * 0.5),
+  eye: new THREE.SphereGeometry(0.014, 8, 6),
+  hand: new THREE.SphereGeometry(0.045, 10, 8),
+  thigh: new THREE.BoxGeometry(0.32, 0.12, 0.4),
+  shin: new THREE.BoxGeometry(0.3, 0.42, 0.12),
+  phone: new THREE.BoxGeometry(0.07, 0.012, 0.13),
+};
+const eyeMat = new THREE.MeshBasicMaterial({ color: 0x111111 });
+const legMat = lambert(0x262a35);
+const phoneMat = new THREE.MeshBasicMaterial({ color: 0x9fd8ff });
+
+const people = spots.map((s, i) => {
+  const p = new THREE.Group();
+  p.position.set(s.x, s.y, s.z);
+  const skin = lambert(SKINS[i % SKINS.length]);
+  const torso = new THREE.Mesh(geo.torso, lambert(SHIRTS[(i * 7) % SHIRTS.length])); torso.position.y = 0.78; p.add(torso);
+  const thigh = new THREE.Mesh(geo.thigh, legMat); thigh.position.set(0, 0.52, 0.14); p.add(thigh);
+  const shin = new THREE.Mesh(geo.shin, legMat); shin.position.set(0, 0.25, 0.32); p.add(shin);
+  const head = new THREE.Group(); head.position.y = 1.15; head.rotation.order = 'YXZ'; p.add(head);
+  head.add(new THREE.Mesh(geo.head, skin));
+  const hair = new THREE.Mesh(geo.hair, lambert(HAIR[(i * 3) % HAIR.length])); hair.position.y = 0.01; hair.rotation.x = -0.25; head.add(hair);
+  for (const ex of [-0.038, 0.038]) { const e = new THREE.Mesh(geo.eye, eyeMat); e.position.set(ex, 0.015, 0.1); head.add(e); }
+  const hands = [-1, 1].map(() => { const h = new THREE.Mesh(geo.hand, skin); p.add(h); return h; });
+  const phone = new THREE.Mesh(geo.phone, phoneMat); phone.position.set(0, 0.68, 0.24); phone.rotation.x = -0.6; p.add(phone);
+  p.userData = { head, hands, phone, phase: Math.random() * 10, baseY: s.y, nextGlance: 0, glanceUntil: 0, glanceYaw: 0, lookUpUntil: 0, distracted: false };
+  hall.add(p);
+  return p;
+});
+
+function applyAudience() {
+  const a = AUDIENCES[settings.aud];
+  people.forEach((p, i) => {
+    p.visible = i < a.n;
+    p.userData.distracted = !!a.distracted && i % 3 === 1;   // a third of them are on their phones
+  });
+}
+applyAudience();
+
+// ================= Back-wall timing lights =================
+const LIGHT_COLORS = { g: 0x57db84, a: 0xeeba52, r: 0xf06d6d };
+const wallLights = {};
+box(3.6, 1.1, 0.08, lambert(0x161a22), 0, 3.0, -9.52, hall);   // housing behind the lights
+['g', 'a', 'r'].forEach((k, i) => {
+  const m = new THREE.Mesh(new THREE.CircleGeometry(0.4, 40), new THREE.MeshBasicMaterial({ color: LIGHT_COLORS[k] }));
+  m.position.set((i - 1) * 1.1, 3.0, -9.47);
+  hall.add(m);
+  wallLights[k] = m;
+});
+
+// ================= Lectern and its control panel =================
+box(0.62, 1.0, 0.4, lambert(0x4a3220), 0, 0.5, -0.78, scene);
+const PW = 1600, PH = 1000;
+const panelCanvas = document.createElement('canvas'); panelCanvas.width = PW; panelCanvas.height = PH;
+const g = panelCanvas.getContext('2d');
+const panelTex = new THREE.CanvasTexture(panelCanvas); panelTex.colorSpace = THREE.SRGBColorSpace; panelTex.anisotropy = 8;
+const panel = new THREE.Mesh(new THREE.PlaneGeometry(1.0, 0.625), new THREE.MeshBasicMaterial({ map: panelTex, transparent: true }));
+panel.position.set(0, 1.2, -0.66);
+panel.rotation.x = -0.45;   // tilted towards your face, like a lectern
+scene.add(panel);
+const PANEL_HOME = { pos: panel.position.clone(), rotX: panel.rotation.x };
+
+// While you speak, the panel shrinks to this small timer card on the lectern top
+const MW = 1000, MH = 500;
+const miniCanvas = document.createElement('canvas'); miniCanvas.width = MW; miniCanvas.height = MH;
+const mg = miniCanvas.getContext('2d');
+const miniTex = new THREE.CanvasTexture(miniCanvas); miniTex.colorSpace = THREE.SRGBColorSpace; miniTex.anisotropy = 8;
+// It lies almost flat on the lectern top, below your line of sight to the audience
+const mini = new THREE.Mesh(new THREE.PlaneGeometry(0.46, 0.23), new THREE.MeshBasicMaterial({ map: miniTex, transparent: true, opacity: 0 }));
+mini.position.set(0, 1.025, -0.75);
+mini.rotation.x = -1.2;
+mini.visible = false;
+scene.add(mini);
+
+const minimised = () => state.phase === 'prep' || state.phase === 'speaking';
+const activeSurface = () => (minimised() ? mini : panel);
+let mt = 0;   // transition: 0 = full panel, 1 = timer card
+function applyMinimise() {
+  const e = mt * mt * (3 - 2 * mt);   // ease in-out
+  panel.visible = e < 1;
+  panel.material.opacity = 1 - e;
+  panel.scale.setScalar(1 - 0.6 * e);
+  panel.position.lerpVectors(PANEL_HOME.pos, mini.position, e);
+  panel.rotation.x = PANEL_HOME.rotX + (mini.rotation.x - PANEL_HOME.rotX) * e;
+  mini.visible = e > 0;
+  mini.material.opacity = e;
+  mini.scale.setScalar(0.7 + 0.3 * e);
+}
+
+// ---------- Canvas helpers ----------
+function txt(ctx, s, x, y, size, color, weight = 600, align = 'left') {
+  ctx.font = `${weight} ${size}px system-ui, sans-serif`;
+  ctx.fillStyle = color; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.fillText(s, x, y);
+}
+function wrap(ctx, s, maxW) {
+  const lines = []; let line = '';
+  for (const w of s.split(' ')) {
+    const test = line ? line + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+function rr(ctx, x, y, w, h, r, fill) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fillStyle = fill; ctx.fill(); }
+
+function lightsOn() {
+  const d = DURATIONS[settings.dur], r = state.remaining, sp = state.phase === 'speaking';
+  return { g: sp && r <= Math.floor(d / 2) && r > 30, a: sp && r <= 30 && r > 0, r: state.phase === 'done' };
+}
+
+const lightHex = (k) => '#' + LIGHT_COLORS[k].toString(16).padStart(6, '0');
+function clockColour() {
+  const on = lightsOn();
+  return on.r ? '#f06d6d' : on.a ? '#eeba52' : on.g ? '#57db84' : '#ffffff';
+}
+
+// ---------- Panel drawing with clickable regions ----------
+const regions = [], miniRegions = [];
+let hoverId = null;
+
+function button(id, label, x, y, w, h, color, enabled, onClick) {
+  const hot = enabled && hoverId === id;
+  rr(g, x, y, w, h, 22, enabled ? (hot ? lighten(color) : color) : '#26324a');
+  txt(g, label, x + w / 2, y + h / 2, 44, enabled ? (color === '#57ca9c' ? '#08251b' : '#ffffff') : '#5d6b82', 750, 'center');
+  if (enabled) regions.push({ id, x, y, w, h, onClick });
+}
+function cell(id, label, value, x, y, w, h, enabled, onClick) {
+  const hot = enabled && hoverId === id;
+  rr(g, x, y, w, h, 18, hot ? '#2c4466' : '#1b2a42');
+  txt(g, label, x + 22, y + 32, 24, '#9dacc4', 700);
+  g.font = '700 36px system-ui, sans-serif';
+  let v = value; while (g.measureText(v).width > w - 70 && v.length > 4) v = v.slice(0, -2);
+  if (v !== value) v = v.trimEnd() + '…';
+  txt(g, v, x + 22, y + 82, 36, enabled ? '#ffffff' : '#7d8aa0', 700);
+  if (enabled) { txt(g, '›', x + w - 30, y + h / 2, 50, '#79ddb8', 700, 'center'); regions.push({ id, x, y, w, h, onClick }); }
+}
+function lighten(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const f = (c) => Math.min(255, Math.round(c * 1.18 + 12));
+  return '#' + [(n >> 16) & 255, (n >> 8) & 255, n & 255].map((c) => f(c).toString(16).padStart(2, '0')).join('');
+}
+
+function drawPanel() {
+  regions.length = 0;
+  g.clearRect(0, 0, PW, PH);
+  rr(g, 0, 0, PW, PH, 40, '#132033');
+  g.strokeStyle = '#2f4560'; g.lineWidth = 5; g.beginPath(); g.roundRect(3, 3, PW - 6, PH - 6, 38); g.stroke();
+
+  // Header and chips
+  txt(g, 'TABLE TOPIC' + (state.topic ? '  #' + state.topic.id : ''), 60, 64, 30, '#79ddb8', 800);
+  if (state.topic) {
+    let right = PW - 60;
+    for (const c of [state.topic.difficulty, state.topic.category]) {
+      g.font = '600 28px system-ui, sans-serif';
+      const w = g.measureText(c).width + 40;
+      rr(g, right - w, 40, w, 48, 24, '#24344c');
+      txt(g, c, right - w / 2, 64, 28, '#bfcfe8', 600, 'center');
+      right -= w + 14;
+    }
+  }
+
+  // Topic text
+  let size = 60;
+  g.font = `750 ${size}px system-ui, sans-serif`;
+  let lines = wrap(g, state.topic ? state.topic.question : 'Press “New question” to begin.', PW - 120);
+  if (lines.length > 3) { size = 46; g.font = `750 ${size}px system-ui, sans-serif`; lines = wrap(g, state.topic.question, PW - 120); }
+  lines.slice(0, 4).forEach((l, i) => txt(g, l, 60, 160 + i * size * 1.2, size, state.topic ? '#e9edf7' : '#7d8aa0', 750));
+
+  // Clock, status, lights
+  txt(g, secs(state.remaining), 60, 480, 150, '#ffffff', 800);
+  txt(g, state.status, 60, 600, 40, '#81dcb7', 700);
+  const on = lightsOn();
+  ['g', 'a', 'r'].forEach((k, i) => {
+    const x = 1180 + i * 125;
+    g.save();
+    if (on[k]) { g.shadowColor = '#' + LIGHT_COLORS[k].toString(16).padStart(6, '0'); g.shadowBlur = 40; }
+    g.globalAlpha = on[k] ? 1 : 0.22;
+    g.beginPath(); g.arc(x, 470, 46, 0, Math.PI * 2);
+    g.fillStyle = '#' + LIGHT_COLORS[k].toString(16).padStart(6, '0'); g.fill();
+    g.restore();
+  });
+  txt(g, 'halfway · last 30 s · end', 1305, 555, 26, '#9dacc4', 600, 'center');
+
+  // Settings row (each cell cycles through its options)
+  const en = idleOrDone(), cw = (PW - 120 - 4 * 16) / 5, cy = 670;
+  const cyc = (k, len) => () => { settings[k] = (settings[k] + 1) % len; saveSettings(); };
+  cell('cat', 'Category', CATEGORIES[settings.cat] === 'All' ? 'All categories' : CATEGORIES[settings.cat], 60, cy, cw, 120, en, cyc('cat', CATEGORIES.length));
+  cell('level', 'Difficulty', LEVELS[settings.level] === 'All' ? 'All levels' : LEVELS[settings.level], 60 + (cw + 16), cy, cw, 120, en, cyc('level', LEVELS.length));
+  cell('dur', 'Speaking time', DURATIONS[settings.dur] < 60 ? DURATIONS[settings.dur] + ' s' : (DURATIONS[settings.dur] / 60) + ' min', 60 + 2 * (cw + 16), cy, cw, 120, en, () => { cyc('dur', DURATIONS.length)(); state.remaining = DURATIONS[settings.dur]; });
+  cell('prep', 'Preparation', PREPS[settings.prep] ? PREPS[settings.prep] + ' s' : 'None', 60 + 3 * (cw + 16), cy, cw, 120, en, cyc('prep', PREPS.length));
+  cell('aud', 'Audience', AUDIENCES[settings.aud].label, 60 + 4 * (cw + 16), cy, cw, 120, en, () => { cyc('aud', AUDIENCES.length)(); applyAudience(); });
+
+  // Action buttons
+  const acts = [
+    ['new', '↻  New question', '#57ca9c', true, chooseQuestion],
+    ['start', '▶  Start', '#36578a', !!state.topic && idleOrDone(), start],
+    ['finish', '■  Finish', '#a8503f', !idleOrDone(), finish],
+  ];
+  if (renderer.xr.isPresenting) acts.push(['exitvr', 'Exit VR', '#3b4a63', true, () => renderer.xr.getSession()?.end()]);
+  const bw = (PW - 120 - (acts.length - 1) * 20) / acts.length;
+  acts.forEach(([id, label, color, enabled, fn], i) => button(id, label, 60 + i * (bw + 20), 840, bw, 120, color, enabled, fn));
+
+  panelTex.needsUpdate = true;
+}
+
+// The minimised card: just the timer (coloured by the timing lights) and Finish
+function drawMini() {
+  miniRegions.length = 0;
+  mg.clearRect(0, 0, MW, MH);
+  rr(mg, 0, 0, MW, MH, 36, '#132033');
+  mg.strokeStyle = '#2f4560'; mg.lineWidth = 5; mg.beginPath(); mg.roundRect(3, 3, MW - 6, MH - 6, 34); mg.stroke();
+
+  txt(mg, secs(state.remaining), 50, 200, 180, clockColour(), 800);
+  txt(mg, state.phase === 'prep' ? 'Preparing…' : 'Speaking', 56, 365, 44, '#81dcb7', 700);
+
+  const on = lightsOn();
+  ['g', 'a', 'r'].forEach((k, i) => {
+    mg.save();
+    if (on[k]) { mg.shadowColor = lightHex(k); mg.shadowBlur = 30; }
+    mg.globalAlpha = on[k] ? 1 : 0.22;
+    mg.beginPath(); mg.arc(700 + i * 100, 110, 34, 0, Math.PI * 2);
+    mg.fillStyle = lightHex(k); mg.fill();
+    mg.restore();
+  });
+
+  const b = { id: 'finish-mini', x: 610, y: 240, w: 340, h: 190, onClick: finish };
+  rr(mg, b.x, b.y, b.w, b.h, 26, hoverId === b.id ? lighten('#a8503f') : '#a8503f');
+  txt(mg, '■  Finish', b.x + b.w / 2, b.y + b.h / 2, 54, '#ffffff', 750, 'center');
+  miniRegions.push(b);
+
+  miniTex.needsUpdate = true;
+}
+
+function redraw() {
+  drawPanel();
+  drawMini();
+  const on = lightsOn();
+  for (const k of ['g', 'a', 'r']) wallLights[k].material.color.set(LIGHT_COLORS[k]).multiplyScalar(on[k] ? 1 : 0.07);
+}
+
+// ================= Session logic (same rules as the 2D app) =================
+function chooseQuestion() {
+  if (!idleOrDone()) finish();
+  let pool = TOPICS.filter((q) => (settings.cat === 0 || q.category === CATEGORIES[settings.cat]) && (settings.level === 0 || q.difficulty === LEVELS[settings.level]));
+  if (!pool.length) { state.status = 'No topics match those filters'; return; }
+  const seen = new Set(readHistory().map((x) => x.topicId));
+  const fresh = pool.filter((x) => !seen.has(x.id));
+  if (fresh.length) pool = fresh;
+  const others = pool.filter((x) => !state.topic || x.id !== state.topic.id);
+  const from = others.length ? others : pool;
+  state.topic = from[Math.floor(Math.random() * from.length)];
+  state.phase = 'idle';
+  state.spokenMs = 0;
+  state.remaining = DURATIONS[settings.dur];
+  state.status = 'Ready: press Start when you are';
+}
+
+function phaseGo(phase, seconds) {
+  state.phase = phase; state.remaining = seconds; state.started = Date.now();
+  state.status = phase === 'prep' ? 'Prepare your response' : 'Speak now';
+}
+function start() {
+  if (!state.topic) return;
+  if (PREPS[settings.prep]) phaseGo('prep', PREPS[settings.prep]); else beginSpeaking();
+}
+function beginSpeaking() {
+  phaseGo('speaking', DURATIONS[settings.dur]);
+  state.speakingStart = Date.now();
+  chime();
+}
+function finish() {
+  if (idleOrDone()) return;
+  const was = state.phase;
+  state.phase = 'done';
+  if (was === 'prep') { state.status = 'Preparation stopped'; return; }
+  state.spokenMs = Math.min(DURATIONS[settings.dur] * 1000, Date.now() - state.speakingStart);
+  const spoken = Math.round(state.spokenMs / 1000);
+  state.status = `Speech complete: ${spoken} s`;
+  const h = readHistory();
+  h.unshift({ id: Date.now(), topicId: state.topic.id, question: state.topic.question, category: state.topic.category, difficulty: state.topic.difficulty, date: new Date().toISOString(), duration: DURATIONS[settings.dur], words: 0, fillers: 0, seconds: spoken, wpm: null, text: '', structure: 'vr' });
+  writeHistory(h);
+  const n = AUDIENCES[settings.aud].n;
+  if (n && spoken >= 5) { applause(n); state.applauseUntil = performance.now() / 1000 + 3.5; }
+}
+function tick() {
+  if (state.phase !== 'prep' && state.phase !== 'speaking') return false;
+  const total = state.phase === 'prep' ? PREPS[settings.prep] : DURATIONS[settings.dur];
+  const r = Math.max(0, total - Math.floor((Date.now() - state.started) / 1000));
+  if (r === state.remaining) return false;
+  state.remaining = r;
+  if (!r) { if (state.phase === 'prep') beginSpeaking(); else finish(); }
+  return true;
+}
+
+// ================= Sound: a chime to start, applause at the end =================
+let actx = null, noiseBuf = null;
+function audio() {
+  try {
+    if (!actx) {
+      actx = new (window.AudioContext || window.webkitAudioContext)();
+      noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    }
+    if (actx.state === 'suspended') actx.resume();
+  } catch { return null; }
+  return actx;
+}
+function chime() {
+  const a = audio(); if (!a) return;
+  [880, 1320].forEach((f, i) => {
+    const o = a.createOscillator(), v = a.createGain(), t = a.currentTime + i * 0.12;
+    o.frequency.value = f;
+    v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(0.15, t + 0.02); v.gain.exponentialRampToValueAtTime(0.001, t + 0.6);
+    o.connect(v).connect(a.destination); o.start(t); o.stop(t + 0.65);
+  });
+}
+function applause(n) {
+  const a = audio(); if (!a) return;
+  const dur = 3.5, count = Math.round(n * dur * 4.5);
+  for (let i = 0; i < count; i++) {
+    const at = Math.random() * dur, t = a.currentTime + at, amp = 0.22 * Math.sqrt(1 - at / dur);
+    const src = a.createBufferSource(); src.buffer = noiseBuf;
+    const bp = a.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 800 + Math.random() * 1800; bp.Q.value = 1.1;
+    const v = a.createGain();
+    v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(amp, t + 0.004); v.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    src.connect(bp).connect(v).connect(a.destination);
+    src.start(t, Math.random() * 0.9, 0.09);
+  }
+}
+
+// ================= Pointing and clicking =================
+const raycaster = new THREE.Raycaster();
+const tmpMatrix = new THREE.Matrix4();
+
+function regionAt(hit) {
+  if (!hit) return null;
+  const isMini = hit.object === mini;
+  const x = hit.uv.x * (isMini ? MW : PW), y = (1 - hit.uv.y) * (isMini ? MH : PH);
+  return (isMini ? miniRegions : regions).find((r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) || null;
+}
+function press(region, ctrl) {
+  if (!region) return;
+  audio();   // unlock sound on the first press
+  ctrl?.userData.inputSource?.gamepad?.hapticActuators?.[0]?.pulse?.(0.5, 35);
+  region.onClick();
+  redraw();
+}
+
+const controllers = [0, 1].map((i) => {
+  const ctrl = renderer.xr.getController(i);
+  const line = new THREE.Line(
+    new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -1)]),
+    new THREE.LineBasicMaterial({ color: 0x9fd0ff }));
+  line.scale.z = 3;
+  ctrl.add(line);
+  ctrl.userData.line = line;
+  ctrl.addEventListener('connected', (e) => { ctrl.userData.inputSource = e.data; });
+  ctrl.addEventListener('disconnected', () => { ctrl.userData.inputSource = null; });
+  ctrl.addEventListener('select', () => press(regionAt(controllerHit(ctrl)), ctrl));
+  scene.add(ctrl);
+  return ctrl;
+});
+function controllerHit(ctrl) {
+  tmpMatrix.identity().extractRotation(ctrl.matrixWorld);
+  raycaster.ray.origin.setFromMatrixPosition(ctrl.matrixWorld);
+  raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tmpMatrix);
+  return raycaster.intersectObject(activeSurface(), false)[0] || null;
+}
+
+const pointer = new THREE.Vector2(-10, -10);
+function setPointer(e) {
+  pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+  pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+}
+function mouseHit() {
+  raycaster.setFromCamera(pointer, camera);
+  return raycaster.intersectObject(activeSurface(), false)[0] || null;
+}
+renderer.domElement.addEventListener('pointermove', setPointer);
+renderer.domElement.addEventListener('click', (e) => {
+  if (renderer.xr.isPresenting) return;
+  setPointer(e);
+  press(regionAt(mouseHit()));
+});
+renderer.xr.addEventListener('sessionstart', redraw);   // adds the Exit VR button
+
+// ================= Audience behaviour =================
+const camPos = new THREE.Vector3(), headPos = new THREE.Vector3();
+function animateAudience(now) {
+  camera.getWorldPosition(camPos);
+  const applauding = now < state.applauseUntil;
+  for (const p of people) {
+    if (!p.visible) continue;
+    const u = p.userData;
+    u.head.getWorldPosition(headPos);
+    const dx = camPos.x - headPos.x, dy = camPos.y - headPos.y, dz = camPos.z - headPos.z;
+    let yaw = Math.atan2(dx, dz), pitch = -Math.atan2(dy, Math.hypot(dx, dz));
+    let onPhone = false;
+
+    if (applauding) {
+      // everyone looks at you
+    } else if (u.distracted) {
+      if (now > u.nextGlance) { u.lookUpUntil = now + 1.2 + Math.random(); u.nextGlance = now + 5 + Math.random() * 8; }
+      if (now >= u.lookUpUntil) { yaw = 0.12 * Math.sin(u.phase); pitch = 0.75; onPhone = true; }
+    } else {
+      if (now > u.nextGlance) {
+        u.glanceUntil = now + 0.8 + Math.random() * 1.4;
+        u.glanceYaw = (Math.random() < 0.5 ? -1 : 1) * (0.5 + Math.random() * 0.6);
+        u.nextGlance = now + (state.phase === 'speaking' ? 9 : 3) + Math.random() * 8;
+      }
+      if (now < u.glanceUntil) { yaw = u.glanceYaw; pitch = 0.05; }
+    }
+    u.head.rotation.y += (yaw - u.head.rotation.y) * 0.06;
+    u.head.rotation.x += (pitch - u.head.rotation.x) * 0.06;
+    u.phone.visible = onPhone;
+    p.position.y = u.baseY + Math.sin(now * 1.1 + u.phase) * 0.006;
+
+    u.hands.forEach((h, i) => {
+      const side = i ? 1 : -1;
+      if (applauding) {
+        const s = Math.abs(Math.sin(now * 13 + u.phase));
+        h.position.set(side * (0.025 + 0.07 * s), 0.86, 0.22);
+      } else if (onPhone) {
+        h.position.set(side * 0.05, 0.66, 0.22);
+      } else {
+        h.position.set(side * 0.13, 0.62, 0.17);
+      }
+    });
+  }
+}
+
+// ================= Frame loop =================
+let lastNow = performance.now() / 1000;
+renderer.setAnimationLoop(() => {
+  const now = performance.now() / 1000, dt = Math.min(0.1, now - lastNow);
+  lastNow = now;
+  if (tick()) redraw();
+
+  // Shrink to the timer card while prep/speaking, grow back afterwards (~0.35 s)
+  const target = minimised() ? 1 : 0;
+  if (mt !== target) {
+    mt += Math.sign(target - mt) * Math.min(Math.abs(target - mt), dt / 0.35);
+    applyMinimise();
+  }
+
+  // Hover highlight from controllers (VR) or mouse (desktop)
+  let hot = null;
+  if (renderer.xr.isPresenting) {
+    for (const ctrl of controllers) {
+      const hit = controllerHit(ctrl);
+      ctrl.userData.line.scale.z = hit ? hit.distance : 3;
+      hot = hot || regionAt(hit);
+    }
+  } else {
+    hot = regionAt(mouseHit());
+    renderer.domElement.style.cursor = hot ? 'pointer' : 'default';
+  }
+  if ((hot?.id || null) !== hoverId) { hoverId = hot?.id || null; drawPanel(); drawMini(); }
+
+  animateAudience(now);
+  renderer.render(scene, camera);
+});
+
+// Desktop view: stand behind the lectern; step back on narrow screens so the panel fits
+function fitCamera() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  camera.position.set(0, 1.65, Math.max(0.15, 0.85 / camera.aspect - 0.6));
+  camera.lookAt(0, 1.05, -2.5);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+}
+fitCamera();
+window.addEventListener('resize', fitCamera);
+renderer.xr.addEventListener('sessionend', () => { fitCamera(); redraw(); });
+redraw();
+</script>
+</body>
+</html>
